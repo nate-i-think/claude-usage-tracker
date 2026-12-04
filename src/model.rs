@@ -29,7 +29,7 @@ pub const FIVE_HOUR_LABEL: &str = "5-hour";
 /// Label of the seven-day (all models) window.
 pub const SEVEN_DAY_LABEL: &str = "7-day all";
 
-/// One usage window (a top-level bucket).
+/// One usage window (a top-level bucket or a per-model limit).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageWindow {
     pub label: String,
@@ -101,17 +101,22 @@ impl Snapshot {
 /// Parse a full `/usage` response body into a [`Snapshot`].
 ///
 /// The windows are the top-level buckets in [`BUCKET_LABELS`] order (kept
-/// if in [`ALWAYS_SHOW`] or utilization is non-null); `extra_usage` and
-/// `seven_day_breakdown` fill the rest. Other keys, the `limits` array
-/// among them, are ignored.
+/// if in [`ALWAYS_SHOW`] or utilization is non-null), then the per-model
+/// limits in the `limits` array ([`parse_model_limits`]); `extra_usage` and
+/// `seven_day_breakdown` fill the rest. Other keys are ignored.
+///
+/// A per-model window (Fable's) is only carried: it is written to
+/// latest.json for readers of that file, and nothing here charts, alerts
+/// on or keeps a history of it.
 pub fn parse_usage(data: &Value, fetched_at: DateTime<Utc>) -> Snapshot {
-    let windows: Vec<UsageWindow> = BUCKET_LABELS
+    let mut windows: Vec<UsageWindow> = BUCKET_LABELS
         .iter()
         .filter_map(|&(key, label)| {
             let w = parse_window(label, data.get(key));
             (ALWAYS_SHOW.contains(&key) || w.utilization.is_some()).then_some(w)
         })
         .collect();
+    windows.extend(parse_model_limits(data));
 
     Snapshot {
         fetched_at,
@@ -119,6 +124,34 @@ pub fn parse_usage(data: &Value, fetched_at: DateTime<Utc>) -> Snapshot {
         extra: parse_extra_usage(data.get("extra_usage")),
         breakdown: parse_breakdown(data.get("seven_day_breakdown")),
     }
+}
+
+/// Per-model windows from the `limits` array.
+///
+/// An entry with a non-empty `scope.model.display_name` becomes a window
+/// labeled by that name (`Fable`), with `percent` as its utilization. The
+/// others (the session and all-models weekly limits, which the top-level
+/// buckets already give) are skipped.
+pub fn parse_model_limits(data: &Value) -> Vec<UsageWindow> {
+    let Some(entries) = data.get("limits").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let name = entry
+                .get("scope")
+                .and_then(|s| s.get("model"))
+                .and_then(|m| m.get("display_name"))
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())?;
+            Some(UsageWindow {
+                label: name.to_owned(),
+                utilization: entry.get("percent").and_then(as_f64),
+                resets_at: parse_dt(entry.get("resets_at")),
+            })
+        })
+        .collect()
 }
 
 /// Parse a `seven_day_breakdown` object (from the API or latest.json).
@@ -364,9 +397,39 @@ mod tests {
         });
         let snap = parse_usage(&data, Utc::now());
         assert_eq!(snap.five_hour_pct(), Some(14.0));
-        // A per-model limit (Fable's) in `limits` makes no window.
+        // A per-model limit (Fable's) in `limits` is a window after the buckets.
         let labels: Vec<&str> = snap.windows.iter().map(|w| w.label.as_str()).collect();
-        assert_eq!(labels, vec!["5-hour", "7-day all"]);
+        assert_eq!(labels, vec!["5-hour", "7-day all", "Fable"]);
+        let fable = snap.window("Fable").unwrap();
+        assert_eq!(fable.utilization, Some(18.0));
+        assert_eq!(
+            fable.resets_at,
+            parse_dt(Some(&json!("2026-10-13T06:00:00.989214+00:00")))
+        );
+        assert!(fable.resets_at.is_some());
+    }
+
+    #[test]
+    fn model_limits_skip_unscoped_entries_and_keep_zero_and_null() {
+        let data = json!({"limits": [
+            {"kind": "session", "percent": 12, "resets_at": "2026-07-01T21:10:01+00:00", "scope": null},
+            {"kind": "weekly_all", "percent": 13, "resets_at": "2026-07-07T06:00:01+00:00"},
+            {"kind": "weekly_scoped", "percent": 0, "resets_at": null,
+             "scope": {"model": {"display_name": "Fable", "id": null}, "surface": null}},
+            {"kind": "weekly_scoped", "percent": 5, "scope": {"model": {"display_name": ""}}},
+            {"kind": "weekly_scoped", "scope": {"model": {"display_name": "Other"}}},
+            "not an object"
+        ]});
+        let windows = parse_model_limits(&data);
+        let got: Vec<(&str, Option<f64>)> = windows
+            .iter()
+            .map(|w| (w.label.as_str(), w.utilization))
+            .collect();
+        assert_eq!(got, vec![("Fable", Some(0.0)), ("Other", None)]);
+        assert_eq!(windows[0].resets_at, None);
+        for no_limits in [json!({}), json!({"limits": null}), json!({"limits": {}})] {
+            assert!(parse_model_limits(&no_limits).is_empty());
+        }
     }
 
     // --- seven_day_breakdown -------------------------------------------------
@@ -387,8 +450,9 @@ mod tests {
         let data: Value = serde_json::from_str(OAUTH_FIXTURE).unwrap();
         let snap = parse_usage(&data, Utc::now());
         let labels: Vec<&str> = snap.windows.iter().map(|w| w.label.as_str()).collect();
-        // Its `limits` array (a Fable entry among them) is ignored.
-        assert_eq!(labels, vec!["5-hour", "7-day all", "Iguana"]);
+        // Its `limits` array gives the Fable window; the others are skipped.
+        assert_eq!(labels, vec!["5-hour", "7-day all", "Iguana", "Fable"]);
+        assert_eq!(snap.window("Fable").unwrap().utilization, Some(0.0));
         assert_eq!(snap.five_hour_pct(), Some(0.0));
         assert_eq!(snap.seven_day_pct(), Some(7.0));
         assert_eq!(
